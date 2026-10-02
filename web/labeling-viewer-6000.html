@@ -211,6 +211,20 @@
   </header>
 
   <main>
+    <section id="training-bar" class="training-bar" aria-label="Complete-square labeling">
+      <div class="control-row">
+        <strong>Training squares</strong>
+        <label>Size <select id="square-size" aria-label="Review square size"><option value="64">64 px</option><option value="256">256 px</option><option value="512" selected>512 px</option><option value="1024">1024 px</option></select></label>
+        <button id="square-tool" type="button" aria-pressed="false">Select square <kbd>Q</kbd></button>
+        <button id="square-focus" type="button" disabled>Zoom to square</button>
+        <button id="square-complete" type="button" disabled>Complete: rest is background</button>
+        <button id="square-clear" type="button" disabled>Clear square supervision</button>
+        <button id="unknown-tool" type="button" aria-pressed="false">Unknown brush <kbd>U</kbd></button>
+        <button id="check-training" type="button">Check training tiles</button>
+      </div>
+      <p>Choose a square, trace every ink stroke, then complete it. Completion trusts all remaining pixels as background. Unknown brush removes all labels locally. Only fully known, supported, conflict-free 64 × 64 tiles qualify.</p>
+      <output id="training-status" role="status">Select a square to start. Checks use a 48-pixel training stride.</output>
+    </section>
     <section class="status-strip" aria-label="Workspace status">
       <span id="resolution-status" class="pill">NATIVE SOURCE PIXELS · NO RESAMPLING</span>
       <span><b id="segment-name">—</b> · <span id="status-crop-name">—</span></span>
@@ -237,7 +251,7 @@
           <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
           <output id="zoom-level">Fit</output>
         </div>
-        <div class="viewer-hint">1–0 models · L current labels · I ink · S supervision · G background · E erase · Space pans · wheel zooms · V flickers · hold \ original · R rotates ruler 90°</div>
+        <div class="viewer-hint">1–0 / Shift+1–0 models · , / . cycle models · Q square · U unknown · L labels · I ink · G background · E erase · Space pans · wheel zooms</div>
         <div id="loading" class="loading" role="status">Loading native crop…</div>
         <div id="asset-status" class="asset-status" role="status">—</div>
       </div>

@@ -7,8 +7,8 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from core import Project, Conflict, rasterize, save_png, load_json, composite, display_probability
-from studio import add_crop, new_round
+from core import Project, Conflict, rasterize, save_png, load_json, composite, display_probability, tile_readiness
+from studio import add_crop, new_round, configure_v8in, add_prediction
 
 
 class ContractTests(unittest.TestCase):
@@ -103,6 +103,103 @@ class ContractTests(unittest.TestCase):
         updated=Project(self.root)
         self.assertEqual(updated.annotation_path('segment-A').read_bytes(),old)
         self.assertEqual((self.root/'labels/round-00/annotations/segment-A.json').read_bytes(),old)
+
+
+class CompleteTileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)/'project'
+        project = Project.init(self.root, 'tile-test', 'Tile test', 8.64, crop_size=128)
+        configure_v8in(argparse.Namespace(project=self.root))
+        project = Project(self.root)
+        project.config['segments'] = [dict(id='s', source_shape_hw=[320, 512],
+            review_shape_hw=[320, 512], layer_names=['00'], crops=[dict(id='c',
+            crop_xywh=[96, 48, 128, 128], papyrus_pixels=128**2)])]
+        from studio import write_config
+        write_config(project)
+        save_png(self.root/'assets/support/s/c.png', np.full((128, 128), 255, np.uint8))
+        self.project = Project(self.root)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def labels(self, size=128):
+        value = self.project.empty('s')
+        value['strokes'] = [dict(mode='supervision_rect_draw', width=size, points=[[96, 48]])]
+        return value
+
+    def test_square_bounds_and_exact_loader_admission(self):
+        value = self.labels(64)
+        masks = self.project.crop_masks(value, 's', 'c')
+        self.assertEqual(np.count_nonzero(masks['training_known']), 4096)
+        self.assertEqual(masks['training_known'][63, 63], 255)
+        self.assertEqual(masks['training_known'][64, 64], 0)
+        self.assertEqual(tile_readiness(masks)['eligible_xy'], [[0, 0]])
+        value = self.labels()
+        masks = self.project.crop_masks(value, 's', 'c')
+        self.assertEqual(tile_readiness(masks)['eligible_xy'], [[0, 0], [48, 0], [0, 48], [48, 48]])
+
+    def test_unknown_hole_removes_complete_tiles_and_all_labels(self):
+        value = self.labels()
+        value['strokes'] += [dict(mode=m, width=2, points=[[151, 103]])
+                            for m in ['ink_draw', 'verified_background_draw', 'unknown_erase']]
+        masks = self.project.crop_masks(value, 's', 'c')
+        self.assertTrue(all(a[55, 55] == 0 for a in masks.values()))
+        self.assertEqual(tile_readiness(masks)['eligible_tiles'], 0)
+
+    def test_physical_holes_and_conflicts_cannot_be_completed_away(self):
+        support = np.full((128, 128), 255, np.uint8)
+        support[55, 55] = 0
+        save_png(self.root/'assets/support/s/c.png', support)
+        self.assertEqual(tile_readiness(self.project.crop_masks(self.labels(), 's', 'c'))['eligible_tiles'], 0)
+        support[:] = 255
+        save_png(self.root/'assets/support/s/c.png', support)
+        value = self.labels()
+        value['strokes'] += [dict(mode=m, width=2, points=[[151, 103]])
+                            for m in ['ink_draw', 'verified_background_draw']]
+        masks = self.project.crop_masks(value, 's', 'c')
+        self.assertGreater(tile_readiness(masks)['conflict_pixels'], 0)
+        self.assertEqual(tile_readiness(masks)['eligible_tiles'], 0)
+
+    def test_export_names_revision_and_readiness_agree(self):
+        _, revision = self.project.annotation('s')
+        saved = self.project.save('s', self.labels(), revision)
+        revision = saved['annotation_sha256']
+        ready = self.project.readiness('s', 'c', revision)
+        result = self.project.export('s', revision)
+        self.assertEqual(result['eligible_tiles'], ready['eligible_tiles'])
+        dest = self.project.label_root()/'exports/s/c'
+        for a, b in [('ink', 'inklabels'), ('training_known', 'mask')]:
+            self.assertEqual((dest/f'{a}.png').read_bytes(), (dest/f'{b}.png').read_bytes())
+        with self.assertRaises(Conflict): self.project.readiness('s', 'c', 'stale')
+        value = self.labels()
+        value['strokes'][0]['points'] = [[500, 48]]
+        with self.assertRaises(ValueError): self.project.validate_annotation(value, 's')
+
+    def test_round_shortcuts_do_not_depend_on_upload_order(self):
+        path = Path(self.temp.name)/'prob.png'
+        save_png(path, np.zeros((128, 128), np.uint8))
+        def upload(round_id):
+            add_prediction(argparse.Namespace(project=self.root, segment='s', crop='c', family=None,
+                round=round_id, label=None, model=f'checkpoint-round-{round_id}', shortcut=None,
+                file=path, encoding='uint8', pre_cropped=True, preferred=False))
+        upload(2)
+        upload(1)
+        upload(8)
+        upload(18)
+        project = Project(self.root)
+        self.assertEqual([project.families[k]['shortcut'] for k in
+            ['expanded9', 'studio', 'youssef-round-00', 'youssef-round-01', 'youssef-round-02', 'youssef-round-08']],
+            ['1', '2', '3', '4', '5', 'Shift+1'])
+        self.assertIsNone(project.families['youssef-round-18']['shortcut'])
+        with self.assertRaises(ValueError): upload(1)
+        _, revision = project.annotation('s')
+        project.save('s', self.labels(), revision)
+        new_round(argparse.Namespace(project=self.root, label_set='round-01', carry_labels=True,
+                                     prediction='youssef-round-01'))
+        updated = Project(self.root)
+        self.assertEqual(updated.annotation('s')[0]['strokes'], self.labels()['strokes'])
+        self.assertTrue((self.root/'labels/round-00/annotations/s.json').exists())
 
 
 if __name__=='__main__':unittest.main()

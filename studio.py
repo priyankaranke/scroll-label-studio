@@ -10,7 +10,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-from core import Project, safe_id, atomic_json, save_png, read_array, display_raw, display_probability, load_json, utc
+from core import Project, safe_id, atomic_json, save_png, read_array, display_raw, display_probability, load_json, utc, SHORTCUTS, V8IN
 
 
 def write_config(project):
@@ -65,30 +65,58 @@ def add_crop(args):
 
 def add_prediction(args):
     project = Project(args.project)
+    if args.round is not None:
+        if not project.config.get('training_pipeline') or args.round < 1:
+            raise ValueError('--round requires the v8in pipeline and a positive round number')
+        args.family = f'youssef-round-{args.round:02d}'
+        args.label = args.label or f'Youssef · round {args.round}'
+        args.shortcut = SHORTCUTS[args.round+2] if args.round+2 < len(SHORTCUTS) else None
+        if not args.model: raise ValueError('--round requires --model with the checkpoint identity')
     fid = safe_id(args.family)
     segment,crop = project.crop(args.segment,args.crop)
     family = project.families.get(fid)
-    if family and ((args.label and args.label!=family['label']) or (args.model and args.model!=family.get('model_id'))):
+    pending = family is not None and family.get('source_encoding') is None
+    if family and ((args.label and args.label!=family['label']) or (args.model and family.get('model_id') and args.model!=family.get('model_id'))):
         raise ValueError('Family identity changed; use a new family ID per checkpoint/version')
     path = project.root/f'assets/predictions/{fid}/{args.segment}/{args.crop}.png'
     if path.exists():
         raise ValueError('Prediction already exists; register a new family ID to compare a new checkpoint')
     if family is None:
         used = {f.get('shortcut') for f in project.families.values()}
-        shortcut = args.shortcut or next((c for c in '1234567890' if c not in used),None)
-        if shortcut and (shortcut not in '1234567890' or len(shortcut)!=1 or shortcut in used):
-            raise ValueError('Shortcut must be an unused digit')
+        shortcut = args.shortcut if args.round is not None else (args.shortcut or next((c for c in SHORTCUTS if c not in used),None))
+        if shortcut and (shortcut not in SHORTCUTS or shortcut in used):
+            raise ValueError('Shortcut must be an unused digit or Shift+digit')
         family = dict(id=fid,label=args.label or fid,model_id=args.model or fid,shortcut=shortcut,
             probability_encoding='uint8 probability / 255; display quantization only', source_encoding=args.encoding)
         project.config['prediction_families'].append(family)
-    elif args.encoding != family['source_encoding'] or (args.shortcut and args.shortcut != family.get('shortcut')):
+    elif (not pending and args.encoding != family['source_encoding']) or (args.shortcut and args.shortcut != family.get('shortcut')):
         raise ValueError('Encoding/shortcut must match the existing family')
+    if pending:
+        if not args.model: raise ValueError('First prediction requires --model with its checkpoint identity')
+        family.update(model_id=args.model, source_encoding=args.encoding)
     array = read_array(args.file,crop['crop_xywh'],segment['source_shape_hw'],args.pre_cropped)
     save_png(path,display_probability(array,args.encoding))
     if args.preferred or not project.config.get('preferred_prediction'):
         project.config['preferred_prediction'] = fid
     write_config(project)
     print(f'Added {fid}: {args.segment}/{args.crop}')
+
+
+def configure_v8in(args):
+    project = Project(args.project)
+    bases = [('expanded9', 'Expanded9 · base', '1'), ('studio', 'Studio · base', '2'),
+             ('youssef-round-00', 'Youssef · round 0', '3')]
+    if project.config.get('training_pipeline') == V8IN:
+        print('v8in labeling is already configured')
+        return
+    if project.families:
+        raise ValueError('Configure v8in before importing predictions; existing families/keys are preserved')
+    project.config['training_pipeline'] = dict(V8IN)
+    project.config['prediction_families'] = [dict(id=fid, label=label, shortcut=key,
+        model_id=None, source_encoding=None) for fid, label, key in bases]
+    project.config['preferred_prediction'] = 'youssef-round-00'
+    write_config(project)
+    print('v8in labeling configured: 1 Expanded9, 2 Studio, 3 Youssef round 0. Restart the server.')
 
 
 def add_reference(args):
@@ -188,7 +216,9 @@ def parser():
     g.add_argument('--support',help='Binary physical papyrus/support image, same input geometry as raw')
     g.add_argument('--all-valid',action='store_true',help='Explicitly declare every in-canvas crop pixel physical support')
     c=command('add-prediction','Add one model probability crop without altering labels')
-    for key in ['segment','crop','family','file']:c.add_argument('--'+key,required=True)
+    for key in ['segment','crop','file']:c.add_argument('--'+key,required=True)
+    g=c.add_mutually_exclusive_group(required=True)
+    g.add_argument('--family');g.add_argument('--round',type=int,help='Youssef FT round, starting at 1')
     c.add_argument('--label');c.add_argument('--model');c.add_argument('--shortcut')
     c.add_argument('--encoding',choices=['uint8','uint16','float01'],required=True)
     c.add_argument('--pre-cropped',action='store_true');c.add_argument('--preferred',action='store_true')
@@ -203,6 +233,7 @@ def parser():
     c=command('serve','Start the local label editor')
     c.add_argument('--port',type=int,default=8766);c.add_argument('--open',action='store_true')
     command('demo','Create a small synthetic project with a prediction')
+    command('configure-v8in','Enable complete-tile labeling and reserve the three base-model shortcuts')
     return p
 
 
@@ -216,12 +247,13 @@ def main():
         elif args.command=='new-round':new_round(args)
         elif args.command=='import-labels':import_labels(args)
         elif args.command=='demo':demo(args)
+        elif args.command=='configure-v8in':configure_v8in(args)
         elif args.command=='export':
             project=Project(args.project)
             for sid in (project.segments if args.all else [args.segment]):
                 _,revision=project.annotation(sid)
                 result=project.export(sid,revision)
-                print(f'{sid}: {result["dataset"]}; {result["conflict_pixels"]} conflicts')
+                print(f'{sid}: {result["dataset"]}; {result["eligible_tiles"]} complete tiles; {result["conflict_pixels"]} conflicts')
         elif args.command=='serve':
             from server import serve
             serve(args.project,args.port,args.open)

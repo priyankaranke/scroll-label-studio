@@ -4,6 +4,79 @@ A reusable version of Priyank's native-pixel `labeling-viewer-6000.html` editor,
 
 The original Region / Surface / Predictions / Labels / Ruler menus, layout, drawing behavior, and display defaults are retained. This repository contains the editor and data adapters. Rendering scroll surfaces, running model inference, and fine-tuning remain in your chosen external pipelines; the studio imports their outputs and exports masks for training. No GPU is needed to run the editor.
 
+## v8-in complete-square labeling and iterative rounds
+
+For the [Youssef v8-in fine-tuning pipeline](https://huggingface.co/YoussefMoNader/ink-8um-v8in-pherc1447-loo-w062), create a project with the new scroll's native calibration, then reserve the baseline prediction families **before importing predictions**:
+
+```bash
+python studio.py init --project projects/my-scroll --id my-scroll \
+  --title 'My scroll' --spacing 8.64 --depth-spacing 8.64
+python studio.py configure-v8in --project projects/my-scroll
+```
+
+Use the actual pixel and depth spacing; the values above are examples. Import the selected segment crops with `add-crop` below. Keep the corresponding authoritative **24 native CT layers** in the external training workspace, aligned exactly to the labels. Display composites and quantized probability images are not training inputs. The editor never derives labels from predictions.
+
+### Label a complete region
+
+1. Press **Q**, then click the surface to select a **512 × 512** review square. Its origin snaps to the crop's 48-pixel training grid. Select 64, 256 or 1024 pixels instead if useful. Selection alone does not create supervision. **Zoom to square** makes detailed tracing easier.
+2. Trace **every ink stroke** in the square with **I**. Use **G** for explicit confident background if desired. Compare predictions with the fixed keys below, and inspect the CT. Predictions are aids, not ground truth.
+3. Click **Complete: rest is background** only when all remaining pixels in that square are confidently non-ink. This adds square supervision underneath the independent ink layer. It does not paint over or remove ink/background conflicts. For dense annotations, this avoids having to brush every background pixel.
+4. Paint uncertain areas with **U — Unknown brush**. This explicitly removes all three label layers locally. Such holes exclude every training tile that touches them. **Clear square supervision** removes only the square's supervision; explicit ink/background remains. Undo/redo works for all these edits, and autosave preserves them across reloads and rounds.
+5. Click **Check training tiles**. The server saves first, rasterizes the actual masks, clips to physical support, excludes ink/background conflicts, and counts **64 × 64 tiles at stride 48 only if all 4,096 pixels are known**. Green outlines show eligible tiles. Counts distinguish ink-containing and background-only tiles, and report unique ink/background pixels within this crop. Counts become stale immediately after an edit. Zero eligible tiles means the crop is not ready for this training loop.
+
+Ink + explicit background can form the certainty mask without any square completion. Sparse scribbles usually leave holes, so they do not admit complete tiles. Square completion additionally asserts that the unmarked pixels in that square are background. No unmarked pixels outside completed/supervised regions are assumed negative. Erase on an individual layer remains independent; **U** is the deliberate all-layer unknown operation.
+
+Use `export` when labels are ready. In a v8in-configured project each crop additionally contains **`inklabels.png`** (target) and **`mask.png`** (certainty), byte-identical to `ink.png` and `training_known.png`. The dataset index records exact eligible tile origins, mask hashes and the saved revision. These are binary targets; this editor does not synthesize anti-aliased soft labels.
+
+**Training coordinates:** exported masks and `eligible_xy` are crop-local, on the recorded full-source `crop_xywh`. Stage the corresponding 24-layer render on those exact bounds as a training segment; the upstream loader starts its stride-48 grid at that crop's `[0,0]`. Reassembling into a full-source canvas changes the grid phase when the crop origin is not divisible by 48, so recompute eligibility if doing that. Avoid overlapping training ROIs (otherwise shared pixels/tiles are repeated); keep all crops from a source segment in one fixed split across rounds. An agent must retain the original source identity and crop bounds when staging training inputs. The editor reports per-crop counts, not a deduplicated cross-crop dataset size.
+
+### Stable prediction keys
+
+| Key | Prediction family | Label |
+| --- | --- | --- |
+| `1` | `expanded9` | Expanded9 · base |
+| `2` | `studio` | Studio · base |
+| `3` | `youssef-round-00` | Youssef · round 0 |
+| `4` through `0` | `youssef-round-01` through `youssef-round-07` | Fine-tuning rounds 1–7 |
+| `Shift+1` through `Shift+0` | `youssef-round-08` through `youssef-round-17` | Fine-tuning rounds 8–17 |
+| `,` / `.` | All available families | Previous / next prediction, including further rounds |
+
+Baseline slots stay reserved even before files arrive. Missing predictions are shown as unavailable; a shortcut never substitutes another model. Keys select one prediction, and pressing the same key again shows CT without predictions. The checkboxes still support overlays of multiple predictions. Label visibility is independent (**L**).
+
+Register a baseline on each crop with its reserved family ID and actual immutable checkpoint identity:
+
+```bash
+python studio.py add-prediction --project projects/my-scroll \
+  --segment segment-001 --crop crop-01 --family youssef-round-00 \
+  --model 'YoussefMoNader/ink-8um-v8in@REVISION; sha256=CHECKPOINT_HASH' \
+  --file /remote/results/round-00.npy --encoding float01 --pre-cropped
+```
+
+After an explicitly requested fine-tune and inference run, add the next round. `--round` assigns both the family ID and stable shortcut, even when rounds are imported out of order:
+
+```bash
+python studio.py add-prediction --project projects/my-scroll \
+  --segment segment-001 --crop crop-01 --round 1 \
+  --model 'youssef-round-01; sha256=CHECKPOINT_HASH' \
+  --file /remote/results/round-01.npy --encoding float01 --pre-cropped --preferred
+python studio.py new-round --project projects/my-scroll \
+  --label-set round-01 --carry-labels --prediction youssef-round-01
+```
+
+Stop the server before importing assets or changing rounds, then restart and reload. Old prediction files and labels remain intact. Do not silently replace a checkpoint under an existing family ID. Each new labeling round carries the cumulative manual annotations, not the previous model's predictions as labels.
+
+### External training and inference handoff
+
+Saving, checking or exporting **never starts training or inference**. Wait for the user's instruction after labeling. Each round starts from the public **base v8-in epoch-6 weights**, with a fresh optimizer and cumulative reviewed labels; it does not automatically initialize from the preceding fine-tune.
+
+Use the released [fine-tuning entry point](https://huggingface.co/YoussefMoNader/ink-8um-v8in-pherc1447-loo-w062/blob/2bf9f421862cda0ed41dcae6e8274c12e295d03a/training/finetune_loo_w062.py) and library at revision `2bf9f421862cda0ed41dcae6e8274c12e295d03a`: full-model training, 24 layers, 64px tiles/stride48, no empty-tile filtering, AdamW, micro-batch4/accumulation8, FP16, ten epochs, final checkpoint. Bind the new scroll's verified layer order; do not assume the PHerc1447-specific reversal applies to a different render. Keep a fixed spatially separated validation split and never call validation on training images held-out performance.
+
+Two researched discrepancies must remain visible when reproducing this release: `NEG_WEIGHT=25` is set by the wrapper, but default `loss_mode=batch` bypasses the weighted per-sample objective; shared defaults also enable 15% warm-up with factor10. Reproducing the released code means preserving those behaviors. Enabling weighted per-sample loss or disabling warm-up would be an intentional recipe change, not an exact historical reproduction. This repository does not claim that the released source is identical to the unavailable historical run environment.
+
+Inference uses [first-letters-inference-optimized](https://github.com/priyankaranke/first-letters-inference-optimized), branch `codex/gh200-inference`, through its `Engine` API, with the existing GH200 environment and shared GPU lease. Preserve Youssef's independent 64px tiles, stride21, native24 ordering, Gaussian numerator/count blending, accepted fused stem and FP8 encoder/FP16 decoder. Retain Studio/Expanded9's own accepted recipes. Reuse the repository's documented measurements; do not substitute upstream slow inference or invent new benchmarks. The engine currently pins baseline checkpoint hashes, so round-checkpoint support must explicitly validate and register the new checkpoint identity rather than disable weight verification. Resolve that integration when the first trained checkpoint exists. Never interrupt another lease owner.
+
+Keep CT, checkpoints, labels and result arrays in private project/workspace storage. Only reusable source belongs in Git. A remote loopback server with an SSH port-forward supports labeling directly where the segment data lives; see the remote usage example below.
+
 ## Quick start
 
 Use Python **3.10+** on macOS or Linux and a current desktop browser. The local service uses Unix file locks. Windows users can run it under WSL. There is no Node build step or CDN dependency.
@@ -87,7 +160,7 @@ Omit `--pre-cropped` for full-source predictions. Use `--encoding uint8` for pro
 
 Use one stable family ID per model/checkpoint/inference version. Add that family to every desired crop; partial coverage is supported and shown in the menu. Each family has independent visibility, opacity, and floor controls. A model is unavailable only on crops without its prediction. `--preferred` controls the default selection on opening the viewer; a URL's `prediction` parameter can override it.
 
-Shortcuts are assigned in registration order: `1` through `9`, then `0`. Supply `--shortcut DIGIT` on the first registration to pin a specific unused digit. Additional families remain available via the menu. Existing predictions cannot be silently replaced; register a new family ID to compare the next fine-tuned checkpoint.
+Generic-project shortcuts are assigned in registration order: `1` through `9`, then `0`, then `Shift+1` through `Shift+0`. Supply `--shortcut KEY` on the first registration to pin a specific unused key. Additional families remain available via the menu and comma/period cycling. For stable baseline/round slots use `configure-v8in` and `--round` above. Existing predictions cannot be silently replaced; register a new family ID to compare the next fine-tuned checkpoint.
 
 ### 4. Launch the labeling workspace
 
@@ -163,6 +236,8 @@ with Image.open(crop_dir / 'ink.png') as image:
 with Image.open(crop_dir / 'training_known.png') as image:
     known = np.asarray(image) != 0
 # Compute the loss only where known=True, against target in {0,1}.
+# For v8-in: admit only 64x64 tiles whose known mask is entirely True;
+# then use the published full-tile loss. Do not use a sparse masked loss.
 # Native model input crops must use the dataset.json source shape and crop_xywh.
 ```
 
@@ -268,7 +343,7 @@ The HTTP server binds only to `127.0.0.1`, serves the editor and explicit crop A
 
 ## Verification and troubleshooting
 
-Seven small contract checks exercise nonzero crop-origin alignment, exact depth compositing, independent erasing, physical support clipping, unknown/conflict handling, revision conflicts and backups, and round isolation:
+Small contract checks exercise nonzero crop-origin alignment, exact depth compositing, independent erasing, physical support clipping, unknown/conflict handling, revision conflicts and backups, round isolation, exact square endpoints and complete-tile admission, v8in exports, and stable shortcuts across out-of-order prediction uploads:
 
 ```bash
 python -m unittest discover -s tests -v

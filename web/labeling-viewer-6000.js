@@ -62,6 +62,8 @@
   let dragging = null;
   let activePointerId = null;
   let activeStroke = null;
+  let selectedSquare = null;
+  let trainingCheck = null;
   let ruler = {x: 0, y: 0, lengthMm: 10, angleDeg: 0};
   let compositeSelection = {start: 6, end: 9, method: 'max'};
   let compositeTimer = 0;
@@ -182,8 +184,14 @@
 
   function installedPredictionFamilies() {
     if (orderedPredictionFamilies) return orderedPredictionFamilies;
-    return orderedPredictionFamilies = (manifest?.prediction_families || []).map((family, index) => ({
-      ...family, shortcut: family.shortcut || ['1','2','3','4','5','6','7','8','9','0'][index] || '',
+    const families = [...(manifest?.prediction_families || [])];
+    if (manifest?.training_pipeline?.id === 'v8in') {
+      const rank = family => family.id === 'expanded9' ? 0 : family.id === 'studio' ? 1
+        : /^youssef-round-\d+$/.test(family.id) ? Number(family.id.split('-').pop())+2 : Infinity;
+      families.sort((a, b) => rank(a)-rank(b));
+    }
+    return orderedPredictionFamilies = families.map(family => ({
+      ...family, shortcut: family.shortcut || '',
     }));
   }
 
@@ -344,6 +352,10 @@
   }
 
   function strokeBox(stroke) {
+    if (stroke.mode.includes('_rect_')) {
+      const [x, y] = stroke.points[0];
+      return [x, y, x + stroke.width, y + stroke.width];
+    }
     const cached = strokeGeometry.get(stroke);
     if (cached?.count === stroke.points.length) return cached.box;
     const radius = Number(stroke.width) / 2 + 2;
@@ -374,6 +386,8 @@
   }
 
   function strokeLayerAction(mode, layer) {
+    if (mode === 'unknown_erase') return 'erase';
+    if (mode.startsWith('supervision_rect_')) return layer === 'supervision' ? (mode.endsWith('_draw') ? 'draw' : 'erase') : null;
     if (layer === 'verified_background') {
       if (mode === 'verified_background_draw') return 'draw';
       if (mode === 'verified_background_erase') return 'erase';
@@ -393,6 +407,16 @@
     if (!stroke.points?.length || !strokeIntersectsCrop(stroke)) return;
     const action = strokeLayerAction(stroke.mode, layer);
     if (!action) return;
+    if (stroke.mode.includes('_rect_')) {
+      const [x, y] = stroke.points[0];
+      targetContext.save();
+      targetContext.globalCompositeOperation = action === 'erase' ? 'destination-out' : 'source-over';
+      targetContext.fillStyle = '#22d3ee';
+      targetContext.fillRect(offsetX + (x-currentCrop.x)*scale, offsetY + (y-currentCrop.y)*scale,
+                             stroke.width*scale, stroke.width*scale);
+      targetContext.restore();
+      return;
+    }
     const geometry = strokeGeometry.get(stroke);
     if (!geometry.path) {
       const path = new Path2D();
@@ -539,6 +563,7 @@
       context.globalAlpha = 1;
     }
     drawArchiveLabels(archiveLayers, dpr, width, height);
+    drawTrainingSquares();
     if ($('show-ruler').checked) drawRuler();
 
     const zoomPercent = scale * 100;
@@ -956,7 +981,7 @@
     if (Number(value.source_shape_hw?.[0]) !== segment.source_height || Number(value.source_shape_hw?.[1]) !== segment.source_width) {
       throw new Error(`Annotation source shape does not match ${segment.id}`);
     }
-    const modes = ['ink', 'background', 'erase', 'ink_draw', 'ink_erase', 'supervision_draw', 'supervision_erase', 'verified_background_draw', 'verified_background_erase'];
+    const modes = ['ink', 'background', 'erase', 'ink_draw', 'ink_erase', 'supervision_draw', 'supervision_erase', 'verified_background_draw', 'verified_background_erase', 'supervision_rect_draw', 'supervision_rect_erase', 'unknown_erase'];
     if (!value.strokes.every(stroke => modes.includes(stroke.mode) && Number(stroke.width) > 0 && Array.isArray(stroke.points) && stroke.points.length)) {
       throw new Error(`Invalid annotation stroke for ${segment.id}`);
     }
@@ -964,7 +989,8 @@
   }
 
   function updateLabelsMenuSummary() {
-    const action = tool === 'pan' ? 'Pan' : `${layerNames[activeLayer]} · ${tool}`;
+    const action = tool === 'pan' ? 'Pan' : tool === 'square' ? 'Select review square'
+      : tool === 'unknown' ? 'Unknown · clear all layers' : `${layerNames[activeLayer]} · ${tool}`;
     $('labels-menu-summary').textContent = `${action} · ${dirty() ? 'unsaved' : 'autosave'}`;
   }
 
@@ -1047,6 +1073,8 @@
     if (!annotation) return;
     annotation.updated_at = new Date().toISOString();
     editRevision += 1;
+    trainingCheck = null;
+    $('training-status').textContent = 'Labels changed. Check training tiles to refresh the count.';
     storeDraft();
     setSaveStatus('Unsaved changes…', 'dirty');
     updateLabelStatus();
@@ -1130,7 +1158,7 @@
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || response.statusText);
-      status.textContent = `${reason === 'navigation' ? 'Auto-exported' : 'Exported'} ${segmentId} ink + supervision · ${result.crops} native crops`;
+      status.textContent = `Exported ${segmentId} · ${result.crops} crops · ${result.eligible_tiles} complete tiles · ${result.conflict_pixels} conflicts`;
       return result;
     } catch (error) {
       status.textContent = `${segmentId} export failed: ${error.message}`;
@@ -1165,6 +1193,103 @@
     scheduleRender();
   }
 
+  function updateSquareButtons() {
+    for (const name of ['square-focus', 'square-complete', 'square-clear']) $(name).disabled = !selectedSquare || !annotation;
+  }
+
+  function selectSquare(point) {
+    const size = Number($('square-size').value);
+    const minX = Math.ceil(Math.max(0, -currentCrop.x)/48)*48;
+    const minY = Math.ceil(Math.max(0, -currentCrop.y)/48)*48;
+    const maxX = Math.floor((Math.min(imageWidth(), current.source_width-currentCrop.x)-size)/48)*48;
+    const maxY = Math.floor((Math.min(imageHeight(), current.source_height-currentCrop.y)-size)/48)*48;
+    if (minX > maxX || minY > maxY) {
+      $('training-status').textContent = 'This square is larger than the in-canvas region. Choose a smaller size.';
+      return;
+    }
+    const x = currentCrop.x + Math.max(minX, Math.min(maxX, Math.round((point[0]-currentCrop.x-size/2)/48)*48));
+    const y = currentCrop.y + Math.max(minY, Math.min(maxY, Math.round((point[1]-currentCrop.y-size/2)/48)*48));
+    selectedSquare = {x, y, size};
+    updateSquareButtons();
+    $('training-status').textContent = `${size} × ${size} square at source (${x}, ${y}). Trace every ink stroke, then complete. Selection alone adds no labels.`;
+    setActiveLayer('ink');
+    setTool('draw');
+    scheduleRender();
+  }
+
+  function focusSquare() {
+    if (!selectedSquare) return;
+    const {x, y, size} = selectedSquare;
+    scale = Math.min(viewport.clientWidth, viewport.clientHeight)*.8/size;
+    offsetX = viewport.clientWidth/2 - (x-currentCrop.x+size/2)*scale;
+    offsetY = viewport.clientHeight/2 - (y-currentCrop.y+size/2)*scale;
+    isFit = false;
+    clampView();
+    scheduleRender();
+  }
+
+  function completeSquare(complete) {
+    if (!annotation || !selectedSquare || activeStroke) return;
+    const {x, y, size} = selectedSquare;
+    annotation.strokes.push({id: globalThis.crypto.randomUUID(),
+      mode: complete ? 'supervision_rect_draw' : 'supervision_rect_erase', width: size, points: [[x, y]]});
+    redoStack = [];
+    markChanged();
+    $('training-status').textContent = complete
+      ? 'Square completed: non-ink pixels are trusted background. Check training tiles for supported coverage and conflicts.'
+      : 'Square supervision cleared. Explicit ink/background labels remain; use Unknown brush to remove all labels locally.';
+    scheduleRender();
+  }
+
+  async function checkTraining() {
+    if (!annotation || activeStroke) return;
+    const sid = current.id, cid = currentCrop.id, revision = editRevision;
+    $('check-training').disabled = true;
+    $('training-status').textContent = 'Saving and checking complete 64 × 64 training tiles…';
+    try {
+      const saved = await persistAnnotation(true);
+      const response = await fetch(`/api/labels/${sid}/readiness`, {method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Label-Set-ID': manifest.label_set_id},
+        body: JSON.stringify({annotation_sha256: saved.annotation_sha256, crop_id: cid})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || response.statusText);
+      if (current.id !== sid || currentCrop.id !== cid || editRevision !== revision) return;
+      trainingCheck = result;
+      $('training-status').textContent = `${result.eligible_tiles.toLocaleString()} eligible tiles here (${result.ink_tiles} with ink, ${result.background_only_tiles} background-only) · ${result.ink_pixels.toLocaleString()} ink + ${result.background_pixels.toLocaleString()} background pixels · ${result.conflict_pixels.toLocaleString()} conflicts. Green outlines show eligible tiles.`;
+      scheduleRender();
+    } catch (error) {
+      $('training-status').textContent = `Training check failed: ${error.message}`;
+    } finally { $('check-training').disabled = false; }
+  }
+
+  function drawTrainingSquares() {
+    context.save();
+    context.globalAlpha = 1;
+    context.lineWidth = 1;
+    context.strokeStyle = '#65ef9666';
+    for (const [x, y] of trainingCheck?.eligible_xy || []) {
+      const dx = offsetX+x*scale, dy = offsetY+y*scale, side = 64*scale;
+      if (dx+side >= 0 && dy+side >= 0 && dx < viewport.clientWidth && dy < viewport.clientHeight) context.strokeRect(dx, dy, side, side);
+    }
+    if (selectedSquare) {
+      const {x, y, size} = selectedSquare;
+      context.lineWidth = 2;
+      context.strokeStyle = '#ffd84d';
+      context.setLineDash([8, 4]);
+      context.strokeRect(offsetX+(x-currentCrop.x)*scale, offsetY+(y-currentCrop.y)*scale, size*scale, size*scale);
+    }
+    context.restore();
+  }
+
+  function cyclePrediction(direction) {
+    const families = installedPredictionFamilies().filter(f => predictionAvailable(f.id));
+    if (!families.length) return;
+    const active = families.findIndex(f => predictionVisible(f.id));
+    const index = active < 0 ? (direction > 0 ? 0 : families.length-1) : (active+direction+families.length)%families.length;
+    for (const [fid, state] of predictionState) state.checkbox.checked = fid === families[index].id;
+    updateOverlayTag();
+  }
+
   function setActiveLayer(next) {
     if (!['ink', 'supervision', 'verified_background'].includes(next)) return;
     activeLayer = next;
@@ -1188,7 +1313,7 @@
 
   function setTool(next) {
     tool = next;
-    for (const name of ['draw', 'erase', 'pan']) {
+    for (const name of ['draw', 'erase', 'pan', 'square', 'unknown']) {
       const button = $(`${name}-tool`);
       const active = name === next;
       button.classList.toggle('active', active);
@@ -1196,7 +1321,7 @@
     }
     viewport.classList.toggle('pan-mode', next === 'pan');
     viewport.classList.toggle('draw-mode', next !== 'pan');
-    if (next === 'pan') brushCursor.hidden = true;
+    if (next === 'pan' || next === 'square') brushCursor.hidden = true;
     updateLabelsMenuSummary();
   }
 
@@ -1216,7 +1341,7 @@
   }
 
   function updateBrushCursor(event) {
-    if (tool === 'pan' || spaceHeld || dragging?.kind === 'pan' || dragging?.kind === 'ruler') {
+    if (tool === 'pan' || tool === 'square' || spaceHeld || dragging?.kind === 'pan' || dragging?.kind === 'ruler') {
       brushCursor.hidden = true;
       return;
     }
@@ -1238,7 +1363,7 @@
     viewport.focus({preventScroll: true});
     activePointerId = event.pointerId;
     viewport.setPointerCapture(event.pointerId);
-    if (rulerHitTest(event.clientX, event.clientY)) {
+    if (tool !== 'square' && rulerHitTest(event.clientX, event.clientY)) {
       dragging = {kind: 'ruler', clientX: event.clientX, clientY: event.clientY, x: ruler.x, y: ruler.y};
       viewport.classList.add('ruler-moving');
       brushCursor.hidden = true;
@@ -1252,9 +1377,13 @@
     }
     const point = sourcePointFromEvent(event);
     if (!point || !annotation) return;
+    if (tool === 'square') {
+      selectSquare(point);
+      return;
+    }
     activeStroke = {
       id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      mode: `${activeLayer}_${tool}`,
+      mode: tool === 'unknown' ? 'unknown_erase' : `${activeLayer}_${tool}`,
       width: Number($('brush-size').value),
       points: [point],
     };
@@ -1400,9 +1529,9 @@
     updateOverlayTag();
   }
 
-  function selectPredictionShortcut(index) {
+  function selectPredictionShortcut(shortcut) {
     const families = installedPredictionFamilies();
-    const family = families.find(item => item.shortcut === String((index + 1) % 10));
+    const family = families.find(item => item.shortcut === shortcut);
     const selected = family ? predictionState.get(family.id) : null;
     if (!selected || selected.checkbox.disabled) return;
     const checked = families.filter(item => predictionState.get(item.id)?.checkbox.checked);
@@ -1416,6 +1545,9 @@
     const clamped = Math.max(0, Math.min(current.crops.length - 1, index));
     cropSelect.selectedIndex = clamped;
     if (currentCrop !== current.crops[clamped]) {
+      selectedSquare = null;
+      trainingCheck = null;
+      updateSquareButtons();
       trimCache(rawCache, 0);
       trimCache(predictionCache, 0);
       trimCache(archiveCache, 0);
@@ -1622,6 +1754,13 @@
   $('draw-tool').addEventListener('click', () => setTool('draw'));
   $('erase-tool').addEventListener('click', () => setTool('erase'));
   $('pan-tool').addEventListener('click', () => setTool('pan'));
+  $('square-tool').addEventListener('click', () => setTool('square'));
+  $('unknown-tool').addEventListener('click', () => setTool('unknown'));
+  $('square-focus').addEventListener('click', focusSquare);
+  $('square-complete').addEventListener('click', () => completeSquare(true));
+  $('square-clear').addEventListener('click', () => completeSquare(false));
+  $('check-training').addEventListener('click', () => { void checkTraining(); });
+  $('square-size').addEventListener('change', () => { selectedSquare = null; updateSquareButtons(); setTool('square'); scheduleRender(); });
   $('ink-layer').addEventListener('click', () => setActiveLayer('ink'));
   $('verified_background-layer').addEventListener('click', () => { setActiveLayer('verified_background'); setTool('draw'); });
   $('supervision-layer').addEventListener('click', () => setActiveLayer('supervision'));
@@ -1700,6 +1839,10 @@
   window.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       for (const menu of controlMenus) menu.open = false;
+      selectedSquare = null;
+      updateSquareButtons();
+      if (tool === 'square') setTool('draw');
+      scheduleRender();
       return;
     }
     if (event.code === 'Space' && event.target instanceof Element && event.target.matches('input[type="checkbox"]')) return;
@@ -1721,9 +1864,16 @@
       setOriginalPreview(true);
     } else if (key === 'v' && !event.repeat) {
       toggleFlicker();
-    } else if (!command && /^[0-9]$/.test(event.key)) {
+    } else if (!command && !event.altKey && /^Digit[0-9]$/.test(event.code)) {
       event.preventDefault();
-      selectPredictionShortcut((Number(event.key) + 9) % 10);
+      selectPredictionShortcut(`${event.shiftKey ? 'Shift+' : ''}${event.code.slice(-1)}`);
+    } else if (!command && key === 'q') {
+      setTool('square');
+    } else if (!command && key === 'u') {
+      setTool('unknown');
+    } else if (!command && (key === ',' || key === '.')) {
+      event.preventDefault();
+      cyclePrediction(key === ',' ? -1 : 1);
     } else if (key === 'l') {
       event.preventDefault();
       toggleLabelsVisibility();

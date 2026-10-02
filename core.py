@@ -21,7 +21,14 @@ Image.MAX_IMAGE_PIXELS = None
 ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$')
 MODES = {'ink', 'background', 'erase', 'ink_draw', 'ink_erase',
          'supervision_draw', 'supervision_erase',
-         'verified_background_draw', 'verified_background_erase'}
+         'verified_background_draw', 'verified_background_erase',
+         'supervision_rect_draw', 'supervision_rect_erase', 'unknown_erase'}
+SHORTCUTS = list('1234567890') + ['Shift+' + c for c in '1234567890']
+V8IN = dict(id='v8in', tile_size=64, stride=48, depth=24,
+             tile_grid='crop-local; reconstruct inputs on these exact crop bounds',
+             certainty='all 4096 pixels known, physically supported, and conflict-free',
+             base_model='YoussefMoNader/ink-8um-v8in',
+             initialization='base model each round; fresh optimizer', epochs=10)
 SEMANTICS = dict(ink=255, supervision=255, unknown='ignored',
                  layer_order=['supervision', 'ink'],
                  editing='draw and erase affect only the selected layer')
@@ -209,11 +216,13 @@ class Project:
             if fid in self.families:
                 raise ValueError('Duplicate prediction family')
             shortcut = family.get('shortcut')
-            if shortcut and (shortcut not in list('1234567890') or shortcut in shortcuts):
-                raise ValueError('Model shortcuts must be unique digits')
+            if shortcut and (shortcut not in SHORTCUTS or shortcut in shortcuts):
+                raise ValueError('Model shortcuts must be unique digits or Shift+digits')
             if shortcut:
                 shortcuts.add(shortcut)
             self.families[fid] = family
+        if cfg.get('training_pipeline') is not None and cfg['training_pipeline'] != V8IN:
+            raise ValueError('Unsupported training pipeline contract')
         default = cfg.get('default_composite', {})
         if default.get('method') not in {'max','min','median'} or any(type(default.get(k)) is not int or default[k] < 0 for k in ['start','end']) or default['start'] > default['end']:
             raise ValueError('Invalid default_composite')
@@ -335,6 +344,11 @@ class Project:
             for point in points:
                 if not isinstance(point,list) or len(point) != 2 or any(type(v) not in (int,float) or not math.isfinite(v) for v in point) or not (0 <= point[0] < width and 0 <= point[1] < height):
                     raise ValueError('Stroke point is outside native source canvas')
+            if '_rect_' in stroke['mode']:
+                if len(points) != 1 or type(size) is not int or any(type(v) is not int for v in points[0]):
+                    raise ValueError('Reviewed squares require one integer origin and integer size')
+                if points[0][0]+size > width or points[0][1]+size > height:
+                    raise ValueError('Reviewed square extends outside native source canvas')
         return value
 
     def save(self, sid, value, expected):
@@ -375,6 +389,7 @@ class Project:
             label_set_id=self.config['label_set_id'], microns_per_pixel=self.config['microns_per_pixel'],
             native_xy_preserved=True, resampling='none', default_composite=self.config['default_composite'],
             preferred_prediction=self.config.get('preferred_prediction'), prediction_families=families,
+            training_pipeline=self.config.get('training_pipeline'),
             reference_labels=refs, reference_label_name=self.config.get('reference_label_name','Reference labels'), segments=segments)
 
     def export(self, sid, expected):
@@ -388,18 +403,13 @@ class Project:
             outputs = []
             for crop in self.segments[sid]['crops']:
                 cid = crop['id']
-                masks = rasterize(annotation, crop['crop_xywh'])
-                with Image.open(self.support_path(sid,cid)) as image:
-                    support = np.array(image) != 0
-                if support.shape != masks['ink'].shape:
-                    raise ValueError('Physical support shape differs from crop')
-                for k in masks:
-                    masks[k][~support] = 0
-                conflict = (masks['ink'] != 0) & (masks['verified_background'] != 0)
-                # Explicit conflict output makes review possible; training_known excludes it.
-                masks['conflicts'] = conflict.astype(np.uint8)*255
-                known = ((masks['supervision'] != 0) | (masks['ink'] != 0) | (masks['verified_background'] != 0)) & ~conflict & support
-                masks['training_known'] = known.astype(np.uint8)*255
+                masks = self.crop_masks(annotation, sid, cid)
+                conflict = masks['conflicts'] != 0
+                known = masks['training_known'] != 0
+                readiness = tile_readiness(masks)
+                if self.config.get('training_pipeline'):
+                    masks['inklabels'] = masks['ink']
+                    masks['mask'] = masks['training_known']
                 files = {}
                 for key,array in masks.items():
                     path = destination/cid/f'{key}.png'
@@ -410,16 +420,64 @@ class Project:
                     physical_support=f'assets/support/{sid}/{cid}.png',
                     physical_support_sha256=hashlib.sha256(self.support_path(sid,cid).read_bytes()).hexdigest(), files=files,
                     supervised_pixels=int(known.sum()), verified_pixels=int((masks['verified_background'] != 0).sum()),
-                    conflict_pixels=int(conflict.sum())))
+                    conflict_pixels=int(conflict.sum()), training=readiness))
             dataset = dict(schema_version=1, project_id=self.config['project_id'], label_set_id=self.config['label_set_id'],
                 annotation_sha256=revision, coordinate_space='source_pixels', microns_per_pixel=self.config['microns_per_pixel'],
                 native_xy_preserved=True, resampling='none', exported_at=utc(),
+                training_pipeline=self.config.get('training_pipeline'),
                 mask_semantics=dict(ink='255=ink target; 0=background or unknown', supervision='255=explicit supervision or ink',
                     verified_background='255=confident non-ink; 0=unknown', training_known='255=use in loss; 0=ignore',
                     conflicts='255=ink/background overlap; excluded from training_known; review before training'), segments=outputs)
             atomic_json(destination/'dataset.json',dataset)
             return dict(ok=True, annotation_sha256=revision, crops=len(outputs), pixels=sum(r['verified_pixels'] for r in outputs),
-                conflict_pixels=sum(r['conflict_pixels'] for r in outputs), dataset=str(destination/'dataset.json'))
+                conflict_pixels=sum(r['conflict_pixels'] for r in outputs),
+                eligible_tiles=sum(r['training']['eligible_tiles'] for r in outputs),
+                dataset=str(destination/'dataset.json'))
+
+    def crop_masks(self, annotation, sid, cid):
+        _, crop = self.crop(sid, cid)
+        masks = rasterize(annotation, crop['crop_xywh'])
+        with Image.open(self.support_path(sid, cid)) as image:
+            support = np.array(image) != 0
+        if support.shape != masks['ink'].shape:
+            raise ValueError('Physical support shape differs from crop')
+        for array in masks.values():
+            array[~support] = 0
+        conflict = (masks['ink'] != 0) & (masks['verified_background'] != 0)
+        known = ((masks['supervision'] != 0) | (masks['ink'] != 0) |
+                 (masks['verified_background'] != 0)) & ~conflict & support
+        masks['conflicts'] = conflict.astype(np.uint8)*255
+        masks['training_known'] = known.astype(np.uint8)*255
+        return masks
+
+    def readiness(self, sid, cid, expected):
+        with self.locked(sid):
+            annotation, revision = self.annotation(sid)
+            if expected != revision:
+                raise Conflict('Labels changed; save before checking training tiles')
+            return dict(ok=True, annotation_sha256=revision,
+                        **tile_readiness(self.crop_masks(annotation, sid, cid)))
+
+
+def tile_readiness(masks):
+    """Exact upstream 64px/stride48 admission; bounded temporary memory per row."""
+    known = masks['training_known'] != 0
+    ink = masks['ink'] != 0
+    height, width = known.shape
+    xs = np.arange(0, width-64+1, 48)
+    eligible = []
+    for y in range(0, height-64+1, 48):
+        sums = np.pad(known[y:y+64].sum(axis=0, dtype=np.int32).cumsum(), (1, 0))
+        for x in xs[(sums[xs+64]-sums[xs]) == 4096]:
+            eligible.append([int(x), y])
+    positive = sum(bool(ink[y:y+64, x:x+64].any()) for x, y in eligible)
+    return dict(tile_size=64, stride=48, grid_origin='crop-local [0,0]',
+                eligible_tiles=len(eligible), ink_tiles=positive,
+                background_only_tiles=len(eligible)-positive,
+                known_pixels=int(known.sum()), ink_pixels=int((known & ink).sum()),
+                background_pixels=int((known & ~ink).sum()),
+                conflict_pixels=int((masks['conflicts'] != 0).sum()),
+                eligible_xy=eligible)
 
 
 def rasterize(annotation, bounds):
@@ -435,6 +493,14 @@ def rasterize(annotation, bounds):
         if mode in {'ink','background','supervision_draw'}: fills['supervision'] = 255
         if mode in {'erase','supervision_erase'}: fills['supervision'] = 0
         if mode.startswith('verified_background_'): fills['verified_background'] = 255 if mode.endswith('_draw') else 0
+        if mode == 'unknown_erase': fills = dict.fromkeys(images, 0)
+        if '_rect_' in mode:
+            px, py = stroke['points'][0]
+            size = stroke['width']
+            # Pillow rectangles include both endpoints; use size-1 for exact pixels.
+            draws['supervision'].rectangle((px-x, py-y, px-x+size-1, py-y+size-1),
+                                           fill=255 if mode.endswith('_draw') else 0)
+            continue
         radius = float(stroke['width'])/2 + 2
         pxs,pys = zip(*stroke['points'])
         if max(pxs)+radius < x or min(pxs)-radius >= x+w or max(pys)+radius < y or min(pys)-radius >= y+h:

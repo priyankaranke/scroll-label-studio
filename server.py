@@ -105,6 +105,12 @@ def serve(root, port=8766, open_browser=False):
                         result = project.export(sid,self.body().get('annotation_sha256'))
                         self.response(200,result)
                         return
+                    if method=='POST' and len(tokens)==4 and tokens[3]=='readiness':
+                        value = self.body()
+                        result = project.readiness(sid, safe_id(value.get('crop_id')),
+                                                   value.get('annotation_sha256'))
+                        self.response(200,result)
+                        return
                     self.response(405,dict(error='Unsupported label action'))
                     return
                 if method=='GET':

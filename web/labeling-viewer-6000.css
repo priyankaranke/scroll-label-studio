@@ -273,3 +273,9 @@
 .verified-background-swatch { background: #65ef96; }
 .archive-controls { display: grid; gap: 8px; padding: 10px; border: 1px solid #d89bff66; border-radius: 8px; background: #21172b; }
 .archive-color { color: #d89bff; font-size: 11px; }
+/* The review workflow stays visible while drawing; existing menus remain intact. */
+.training-bar { margin: 0 0 10px; padding: 10px 14px; border: 1px solid #36535c; border-radius: 10px; background: #101e27; color: #e0edf0; }
+.training-bar .control-row { flex-wrap: wrap; gap: 8px; }
+.training-bar p { margin: 8px 0 5px; font-size: 12px; color: #b5c8cc; max-width: 1100px; }
+.training-bar output { font-size: 12px; color: #9fe7d9; }
+.training-bar button[aria-pressed="true"] { background: #315e6a; border-color: #86d5df; }
